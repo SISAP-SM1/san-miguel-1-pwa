@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#1f2937">
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="styles.css">
+  <title>San Miguel 1 — Cobranza</title>
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="brand">💧 San Miguel 1</div>
+    <div class="top-actions">
+      <span id="statusText" class="status">Cargando…</span>
+      <button id="btnConfig" class="icon-btn" title="Configurar aviso">⚙️</button>
+    </div>
+  </header>
+
+  <main id="panelCentral" class="panel-central">
+
+    <!-- BLOQUE 1: Ficha -->
+    <section class="card ficha">
+      <div class="aviso-header">AVISO DE COBRANZA</div>
+      <div class="ficha-row big"><div class="ficha-label">NUL</div><div class="ficha-valor" id="fNul">—</div></div>
+      <div class="ficha-row"><div class="ficha-label">CODIGO</div><div class="ficha-valor" id="fCod">—</div></div>
+      <div class="ficha-row nombre"><div class="ficha-valor" id="fNombre">—</div></div>
+      <div class="ficha-row"><div class="ficha-label">LECTURA ANTERIOR</div><div class="ficha-valor" id="fLecAnt">—</div></div>
+      <div class="ficha-row"><div class="ficha-label">LECTURA ACTUAL</div><div class="ficha-valor" id="fLecAct">—</div></div>
+      <div class="ficha-row"><div class="ficha-label">M3</div><div class="ficha-valor" id="fM3">—</div></div>
+      <div class="ficha-row"><div class="ficha-label">TOTAL bs</div><div class="ficha-valor" id="fTotalBs">—</div></div>
+      <div class="ficha-row"><div class="ficha-label">MORA</div><div class="ficha-valor" id="fMora">—</div></div>
+      <div class="ficha-row"><div class="ficha-label">RECONEXION</div><div class="ficha-valor" id="fRecon">—</div></div>
+      <div class="ficha-row"><div class="ficha-label">TOTAL</div><div class="ficha-valor" id="fTotal">—</div></div>
+      <div class="ficha-row center"><div class="ficha-label">TOTAL MESES</div><div class="ficha-valor" id="fTotalMeses">—</div></div>
+      <div class="ficha-row center"><div class="ficha-label">TOTAL DEUDA ACUMULADA</div><div class="ficha-valor" id="fTotalDeuda">—</div></div>
+      <div id="mesesDeuda" class="meses-deuda"></div>
+    </section>
+
+    <!-- BLOQUE 2: Comandos, captura y teclado -->
+    <section class="card comandos">
+      <div class="nul-ruta">
+        <span class="nul-ruta-label">NUL RUTA</span>
+        <span class="nul-ruta-val" id="nulRuta">—</span>
+      </div>
+      <div class="nav-btns">
+        <button id="btnAnterior" class="nav-btn">▲</button>
+        <button id="btnSiguiente" class="nav-btn">▼</button>
+      </div>
+      <div class="nav-labels"><span>ANTERIOR</span><span>SIGUIENTE</span></div>
+
+      <div class="lectura-box">
+        <label for="inpLectura">LECTURA ACTUAL</label>
+        <input id="inpLectura" type="text" inputmode="none" readonly placeholder="—" autocomplete="off">
+      </div>
+
+      <!-- Teclado numérico grande -->
+      <div class="keypad" id="keypad">
+        <button class="key" data-key="1">1</button>
+        <button class="key" data-key="2">2</button>
+        <button class="key" data-key="3">3</button>
+        <button class="key" data-key="4">4</button>
+        <button class="key" data-key="5">5</button>
+        <button class="key" data-key="6">6</button>
+        <button class="key" data-key="7">7</button>
+        <button class="key" data-key="8">8</button>
+        <button class="key" data-key="9">9</button>
+        <button class="key key-clear" data-key="DEL">DEL</button>
+        <button class="key" data-key="0">0</button>
+        <button class="key key-back" data-key="⌫">⌫</button>
+      </div>
+
+      <button id="btnRegistrar" class="action-btn registrar"><span class="icon">📝</span><span>REGISTRAR</span></button>
+      <button id="btnImprimir" class="action-btn imprimir"><span class="icon">🖨️</span><span>IMPRIMIR</span></button>
+    </section>
+
+    <!-- BLOQUE 3: Secciones e internos -->
+    <section class="card secciones">
+      <button id="btnToggleSecciones" class="toggle-secciones">▾ SECCIONES</button>
+      <div id="seccionesCont" class="secciones-cont">
+        <div id="seccionesGrid" class="secciones-grid"></div>
+        <div id="internosGrid" class="internos-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal de configuración -->
+  <div id="configModal" class="modal hidden">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2>⚙️ Configuración del Aviso</h2>
+        <button id="btnCerrarConfig" class="close-btn">✕</button>
+      </div>
+
+      <div class="config-section">
+        <h4>Período y fechas</h4>
+        <label>Período del aviso (MES - AAAA):
+          <input id="cfgPeriodo" type="text">
+        </label>
+
+        <label>Días de cobro (tocá los días en el calendario):</label>
+        <div id="calendarioCobro" class="calendario"></div>
+        <div id="diasCobroList" class="chips"></div>
+
+        <label>Fecha lectura anterior:
+          <input id="cfgFecAnt" type="text">
+        </label>
+        <label>Fecha y hora de lectura:
+          <input id="cfgFecAct" type="text">
+        </label>
+
+        <label class="checkbox-line">
+          <input id="cfgMostrarNueva" type="checkbox"> Mostrar fecha de nueva lectura
+        </label>
+        <label>Fecha nueva lectura:
+          <input id="cfgFecNueva" type="date">
+        </label>
+      </div>
+
+      <div class="config-section">
+        <h4>Horario y formato</h4>
+        <label>Horario de cobro: <input id="cfgHorario" type="text"></label>
+        <label>Largo del aviso (mm): <input id="cfgLargo" type="number" value="120"></label>
+      </div>
+
+      <div class="config-actions">
+        <button id="btnGuardarConfig" class="action-btn registrar">💾 Guardar</button>
+        <button id="btnVistaPreviaConfig" class="action-btn imprimir">👁️ Ver formato</button>
+      </div>
+
+      <div id="avisoPreview" class="aviso-preview hidden"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
