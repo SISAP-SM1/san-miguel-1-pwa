@@ -1,4 +1,4 @@
-const CACHE = 'sm1-v12';
+const CACHE = 'sm1-v14';
 const ASSETS = ['./index.html', './app.js', './styles.css', './manifest.json'];
 
 self.addEventListener('install', function(ev) {
@@ -26,7 +26,6 @@ self.addEventListener('fetch', function(ev) {
   const req = ev.request;
   if (req.method !== 'GET') return;
 
-  // No cachear peticiones externas a Google Apps Script
   if (req.url.indexOf('script.google.com') !== -1) {
     return;
   }

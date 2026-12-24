@@ -1,10 +1,12 @@
 /* ============================================================
    SISTEMA DE AGUA POTABLE "SAN MIGUEL 1" — Frontend PWA
-   Reemplaza completamente el archivo app.js anterior
+   Modo Calle Seguro: Cola Local + Subida Confirmada + Respaldo CSV
+   (Cálculos y formato visual intactos)
    ============================================================ */
 
 const API_URL = 'https://script.google.com/macros/s/AKfycbxW-hOIezAjhKlRpNG7wq3T9RSAYGyrNjo2NrRuo-2Najaa_dWTqfXkjfT7w7mQq77DAg/exec';
-const STORAGE_KEY = 'sm1_cache_v12';
+const STORAGE_KEY = 'sm1_cache_v14';
+const QUEUE_KEY = 'sm1_cola_pendientes_v1';
 
 const MESES_NOMBRES = [
   'ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO',
@@ -24,7 +26,8 @@ const state = {
   seccionActiva: null,
   diasCobro: [],
   calYear: new Date().getFullYear(),
-  calMonth: new Date().getMonth()
+  calMonth: new Date().getMonth(),
+  cola: {} // { [cod]: { cod, lecturaActual, forzarSobrescritura, fechaHoraRegistro, registro, nombre, nul, estado } }
 };
 
 function $(id) {
@@ -56,6 +59,32 @@ function ahoraTexto() {
   return `${dd}/${mm}/${yyyy}    ${hh}:${mi}:${ss}`;
 }
 
+function pedirAlmacenamientoPersistente() {
+  if (navigator.storage && navigator.storage.persist) {
+    navigator.storage.persist().catch(() => {});
+  }
+}
+
+function guardarColaLocal() {
+  try {
+    localStorage.setItem(QUEUE_KEY, JSON.stringify(state.cola));
+  } catch (err) {
+    console.warn('No se pudo guardar cola local:', err);
+  }
+  actualizarBarraSegura();
+}
+
+function cargarColaLocal() {
+  try {
+    const raw = localStorage.getItem(QUEUE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      state.cola = parsed;
+    }
+  } catch (_) {}
+}
+
 function guardarCacheLocal() {
   try {
     const data = {
@@ -77,21 +106,145 @@ function guardarCacheLocal() {
 
 function cargarCacheLocal() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw =
+      localStorage.getItem(STORAGE_KEY) ||
+      localStorage.getItem('sm1_cache_v13') ||
+      localStorage.getItem('sm1_cache_v12');
     if (!raw) return false;
     const data = JSON.parse(raw);
     if (!data || !Array.isArray(data.ruta) || data.ruta.length === 0) return false;
     Object.assign(state, data);
     if (state.idx >= state.ruta.length) state.idx = 0;
     return true;
-  } catch (err) {
+  } catch (_) {
     return false;
   }
 }
 
-/* ============================================================
-   CONEXIÓN CON GOOGLE APPS SCRIPT (JSONP para evitar CORS)
-   ============================================================ */
+function obtenerPendientesLista() {
+  return Object.values(state.cola || {});
+}
+
+function inyectarBarraSegura() {
+  if ($('sm1SafeBar')) return;
+  const bar = document.createElement('div');
+  bar.id = 'sm1SafeBar';
+  bar.style.cssText = [
+    'display:flex',
+    'flex-wrap:wrap',
+    'gap:8px',
+    'align-items:center',
+    'justify-content:space-between',
+    'padding:8px 12px',
+    'margin:8px 0',
+    'border-radius:10px',
+    'background:rgba(15,23,42,0.85)',
+    'border:1px solid rgba(148,163,184,0.35)',
+    'color:#e2e8f0',
+    'font-size:13px'
+  ].join(';');
+
+  bar.innerHTML = `
+    <span id="sm1PendientesTxt" style="font-weight:600;">Pendientes por subir: 0</span>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button type="button" id="btnSubirPendientes" style="padding:7px 12px;border-radius:8px;border:none;background:#16a34a;color:#fff;font-weight:700;cursor:pointer;">
+        Subir pendientes (0)
+      </button>
+      <button type="button" id="btnDescargarCSV" style="padding:7px 12px;border-radius:8px;border:none;background:#2563eb;color:#fff;font-weight:700;cursor:pointer;">
+        Descargar respaldo (.csv)
+      </button>
+    </div>
+  `;
+
+  const anchor = $('statusText')?.parentNode || document.body;
+  if (anchor && anchor.parentNode) {
+    anchor.parentNode.insertBefore(bar, anchor.nextSibling);
+  } else {
+    document.body.prepend(bar);
+  }
+
+  $('btnSubirPendientes').addEventListener('click', subirColaPendientes);
+  $('btnDescargarCSV').addEventListener('click', descargarRespaldoCSV);
+  actualizarBarraSegura();
+}
+
+function actualizarBarraSegura() {
+  const n = obtenerPendientesLista().length;
+  const txt = $('sm1PendientesTxt');
+  const btn = $('btnSubirPendientes');
+  if (txt) {
+    txt.textContent = n > 0
+      ? `⏳ Pendientes por subir a Sheets: ${n}`
+      : '✅ Todo sincronizado (0 pendientes)';
+    txt.style.color = n > 0 ? '#fde68a' : '#86efac';
+  }
+  if (btn) {
+    btn.textContent = `Subir pendientes (${n})`;
+    btn.disabled = n === 0;
+    btn.style.opacity = n === 0 ? '0.6' : '1';
+  }
+}
+
+function calcularLocalMismaRegla(d, lecturaActual) {
+  const tarifaBase = Number(state.parametros['TARIFA_BASE_M3']) || 7;
+  const tarifaAdicional = Number(state.parametros['TARIFA_ADICIONAL_M3']) || 7;
+  const lecAnterior = Number(d.lecturaAnterior) || 0;
+  const mora = Number(d.mora) || 0;
+  const reconexion = Number(d.reconexion) || 0;
+
+  const m3 = lecturaActual - lecAnterior;
+  const totalBs = (m3 <= 1) ? tarifaBase : (m3 * tarifaAdicional);
+  const totalMes = totalBs + mora + reconexion;
+
+  return {
+    nulOriginal: d.nulOriginal,
+    cod: d.cod,
+    nombre: d.nombre,
+    lecturaAnterior: lecAnterior,
+    lecturaActual: lecturaActual,
+    m3: m3,
+    totalBs: totalBs,
+    mora: mora,
+    reconexion: reconexion,
+    totalMes: totalMes
+  };
+}
+
+function actualizarMesActualLocalEnMorosos(cod, totalMes) {
+  const m = state.morosos[cod] || { cod: cod, meses: [0, 0, 0, 0, 0, 0], totalDeuda: 0, mesesAdeudados: 0 };
+  const meses = Array.isArray(m.meses) ? m.meses.slice() : [0, 0, 0, 0, 0, 0];
+
+  const periodoRaw = String(state.configAviso?.PERIODO || state.parametros['PERIODO'] || '').trim().toUpperCase();
+  const mesPeriodo = periodoRaw.split(/[- ]/)[0].trim();
+  const headers = (state.nombresMeses || []).map((v) => String(v || '').trim().toUpperCase());
+
+  let idxMes = mesPeriodo ? headers.indexOf(mesPeriodo) : -1;
+  if (idxMes === -1) {
+    for (let i = headers.length - 1; i >= 0; i--) {
+      if (headers[i] !== '') { idxMes = i; break; }
+    }
+  }
+  if (idxMes === -1) idxMes = 5;
+
+  meses[idxMes] = Number(totalMes) || 0;
+
+  let totalDeuda = 0;
+  let mesesAdeudados = 0;
+  for (let i = 0; i < meses.length; i++) {
+    const val = Number(meses[i]);
+    if (!isNaN(val) && val > 0) {
+      totalDeuda += val;
+      if (val > 1) mesesAdeudados++;
+    }
+  }
+
+  state.morosos[cod] = {
+    cod: cod,
+    meses: meses,
+    totalDeuda: totalDeuda,
+    mesesAdeudados: mesesAdeudados
+  };
+}
 
 function cargarDesdeSheetJSONP() {
   return new Promise((resolve, reject) => {
@@ -132,9 +285,11 @@ function cargarDesdeSheetJSONP() {
 }
 
 async function inicializarDatos() {
+  pedirAlmacenamientoPersistente();
+  cargarColaLocal();
+  inyectarBarraSegura();
   setStatus('Cargando…', '#fde68a');
 
-  // Si hay copia local, mostrarla de inmediato mientras actualiza
   if (cargarCacheLocal()) {
     renderSecciones();
     renderFichaActual();
@@ -156,11 +311,20 @@ async function inicializarDatos() {
     state.secciones = res.secciones || [];
     state.porSeccion = res.porSeccion || {};
 
+    // Reaplicar encima cualquier lectura que siga pendiente en cola local
+    obtenerPendientesLista().forEach((item) => {
+      if (item.registro) {
+        state.datos[item.cod] = item.registro;
+        actualizarMesActualLocalEnMorosos(item.cod, item.registro.totalMes);
+      }
+    });
+
     if (state.idx >= state.ruta.length) state.idx = 0;
 
     guardarCacheLocal();
     renderSecciones();
     renderFichaActual();
+    actualizarBarraSegura();
     setStatus(`En línea (${state.ruta.length} socios)`, '#86efac');
   } catch (err) {
     console.error(err);
@@ -172,10 +336,6 @@ async function inicializarDatos() {
     }
   }
 }
-
-/* ============================================================
-   RENDER DE FICHA Y SECCIONES
-   ============================================================ */
 
 function renderFichaActual() {
   if (!state.ruta.length) {
@@ -190,10 +350,11 @@ function renderFichaActual() {
   const cod = String(item.cod || '').trim();
   const d = state.datos[cod] || {};
   const m = state.morosos[cod] || {};
+  const pendiente = Boolean(state.cola[cod]);
 
   $('nulRuta').textContent = item.nul !== undefined ? String(item.nul) : '—';
   $('fNul').textContent = d.nulOriginal !== undefined && d.nulOriginal !== '' ? d.nulOriginal : (item.nul || '—');
-  $('fCod').textContent = cod || '—';
+  $('fCod').textContent = pendiente ? `${cod} ⏳` : (cod || '—');
   $('fNombre').textContent = d.nombre || item.nombre || '—';
   $('fLecAnt').textContent = formatearNumero(d.lecturaAnterior);
   $('fLecAct').textContent = formatearNumero(d.lecturaActual);
@@ -209,7 +370,6 @@ function renderFichaActual() {
   $('fTotalMeses').textContent = String(mesesAdeudados);
   $('fTotalDeuda').textContent = formatearNumero(totalDeuda) + ' Bs';
 
-  // Desglose de meses adeudados
   const contMeses = $('mesesDeuda');
   if (contMeses) {
     const valores = Array.isArray(m.meses) ? m.meses : [];
@@ -230,7 +390,6 @@ function renderFichaActual() {
     }
   }
 
-  // Cargar lectura actual en el input si ya existe, si no dejar vacío
   const inp = $('inpLectura');
   if (inp) {
     inp.value = (d.lecturaActual !== '' && d.lecturaActual !== null && d.lecturaActual !== undefined)
@@ -284,10 +443,6 @@ function renderSecciones() {
   }
 }
 
-/* ============================================================
-   NAVEGACIÓN Y TECLADO NUMÉRICO
-   ============================================================ */
-
 function irAnterior() {
   if (!state.ruta.length) return;
   state.idx = (state.idx - 1 + state.ruta.length) % state.ruta.length;
@@ -312,10 +467,6 @@ function manejarTecla(key) {
   }
 }
 
-/* ============================================================
-   REGISTRAR LECTURA (POST a Apps Script)
-   ============================================================ */
-
 async function registrarLectura(forzar = false) {
   if (!state.ruta.length) {
     alert('No hay socios cargados todavía.');
@@ -337,58 +488,186 @@ async function registrarLectura(forzar = false) {
     return;
   }
 
-  const d = state.datos[cod] || {};
+  const d = state.datos[cod] || { cod: cod, nombre: item.nombre, nulOriginal: item.nul };
   const lecAnterior = Number(d.lecturaAnterior) || 0;
   if (lecturaActual < lecAnterior) {
     alert(`La lectura actual (${lecturaActual}) es menor a la lectura anterior (${lecAnterior}).`);
     return;
   }
 
-  setStatus('Guardando…', '#fde68a');
+  const previa = d.lecturaActual;
+  const tienePrevia = previa !== '' && previa !== null && previa !== undefined;
+  if (tienePrevia && !forzar) {
+    const ok = confirm(
+      `El socio ${cod} ya tiene registrada la lectura ${previa}.\n\n¿Deseas reemplazarla por ${lecturaActual}?`
+    );
+    if (!ok) return;
+    forzar = true;
+  }
+
+  // 1) Guardado inmediato en la tablet (Cola Segura)
+  const fechaHora = ahoraTexto();
+  const regLocal = calcularLocalMismaRegla(d, lecturaActual);
+  state.datos[cod] = regLocal;
+  actualizarMesActualLocalEnMorosos(cod, regLocal.totalMes);
+
+  state.cola[cod] = {
+    cod: cod,
+    nul: item.nul || '',
+    nombre: regLocal.nombre || item.nombre || '',
+    lecturaActual: lecturaActual,
+    forzarSobrescritura: true,
+    fechaHoraRegistro: fechaHora,
+    registro: regLocal
+  };
+
+  guardarColaLocal();
+  guardarCacheLocal();
+  renderFichaActual();
+  setStatus('Guardado en tablet ⏳ (pendiente)', '#fde68a');
+
+  // 2) Intento rápido en segundo plano si hay internet
+  if (navigator.onLine) {
+    enviarItemASheets(cod, true);
+  }
+}
+
+async function enviarItemASheets(cod, silencioso = false) {
+  const item = state.cola[cod];
+  if (!item) return true;
 
   try {
     const res = await fetch(API_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({
-        cod: cod,
-        lecturaActual: lecturaActual,
-        forzarSobrescritura: forzar,
-        fechaHoraRegistro: ahoraTexto()
+        cod: item.cod,
+        lecturaActual: item.lecturaActual,
+        forzarSobrescritura: true,
+        fechaHoraRegistro: item.fechaHoraRegistro
       })
     });
 
     const data = await res.json();
-
-    if (data && data.requiereConfirmacion) {
-      setStatus(`En línea (${state.ruta.length} socios)`, '#86efac');
-      const ok = confirm(
-        `El socio ${cod} ya tiene registrada la lectura ${data.lecturaExistente}.\n\n¿Deseas reemplazarla por ${lecturaActual}?`
-      );
-      if (ok) {
-        await registrarLectura(true);
-      }
-      return;
-    }
-
     if (!data || !data.ok) {
-      throw new Error((data && data.error) || 'No se pudo guardar en Google Sheets.');
+      throw new Error((data && data.error) || 'No se confirmó el guardado en Google Sheets.');
     }
 
+    // Confirmación real del servidor: actualizar estado y quitar de la cola
     state.datos[cod] = data.registro;
+    if (Array.isArray(data.nombresMeses) && data.nombresMeses.length) {
+      state.nombresMeses = data.nombresMeses;
+    }
+    if (data.moroso) {
+      state.morosos[cod] = data.moroso;
+    }
+
+    delete state.cola[cod];
+    guardarColaLocal();
     guardarCacheLocal();
     renderFichaActual();
-    setStatus('Lectura guardada ✅', '#86efac');
+    setStatus('Confirmado en Sheets ✅', '#86efac');
+    return true;
   } catch (err) {
-    console.error(err);
-    setStatus('Error al guardar', '#fca5a5');
-    alert('Error al registrar lectura:\n' + err.message);
+    console.warn('Pendiente en cola local:', cod, err.message);
+    if (!silencioso) {
+      setStatus(`Sigue pendiente: ${cod}`, '#fca5a5');
+    }
+    return false;
   }
 }
 
-/* ============================================================
-   IMPRIMIR AVISO
-   ============================================================ */
+async function subirColaPendientes() {
+  const lista = obtenerPendientesLista();
+  if (lista.length === 0) {
+    alert('No hay lecturas pendientes por subir.');
+    return;
+  }
+
+  const btn = $('btnSubirPendientes');
+  if (btn) btn.disabled = true;
+
+  let okCount = 0;
+  let failCount = 0;
+
+  for (let i = 0; i < lista.length; i++) {
+    const it = lista[i];
+    setStatus(`Subiendo ${i + 1}/${lista.length} (${it.cod})…`, '#fde68a');
+    const ok = await enviarItemASheets(it.cod, true);
+    if (ok) okCount++;
+    else failCount++;
+  }
+
+  actualizarBarraSegura();
+  if (failCount === 0) {
+    setStatus(`Todo subido (${okCount}) ✅`, '#86efac');
+    alert(`Se confirmaron ${okCount} lecturas en Google Sheets.`);
+  } else {
+    setStatus(`Subidas: ${okCount} | Pendientes: ${failCount}`, '#fde68a');
+    alert(`Se confirmaron ${okCount} lecturas.\nQuedaron ${failCount} pendientes en la tablet (no se borraron).`);
+  }
+}
+
+function escaparCSV(v) {
+  const s = String(v === undefined || v === null ? '' : v);
+  if (/[",\n;]/.test(s)) {
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
+  return s;
+}
+
+function descargarRespaldoCSV() {
+  const encabezados = [
+    'ESTADO', 'FECHA_HORA', 'NUL', 'COD', 'NOMBRE',
+    'LECTURA_ANTERIOR', 'LECTURA_ACTUAL', 'M3',
+    'TOTAL_BS', 'MORA', 'RECONEXION', 'TOTAL_MES'
+  ];
+
+  const filas = [encabezados.join(',')];
+
+  state.ruta.forEach((r) => {
+    const cod = String(r.cod || '').trim();
+    const d = state.datos[cod] || {};
+    const colaItem = state.cola[cod];
+    const tieneLectura = d.lecturaActual !== '' && d.lecturaActual !== null && d.lecturaActual !== undefined;
+    if (!tieneLectura && !colaItem) return;
+
+    const estado = colaItem ? 'PENDIENTE_SUBIR' : 'EN_SHEETS';
+    const fecha = colaItem ? colaItem.fechaHoraRegistro : '';
+
+    filas.push([
+      estado,
+      fecha,
+      d.nulOriginal ?? r.nul ?? '',
+      cod,
+      d.nombre ?? r.nombre ?? '',
+      d.lecturaAnterior ?? '',
+      d.lecturaActual ?? '',
+      d.m3 ?? '',
+      d.totalBs ?? '',
+      d.mora ?? '',
+      d.reconexion ?? '',
+      d.totalMes ?? ''
+    ].map(escaparCSV).join(','));
+  });
+
+  if (filas.length === 1) {
+    alert('Todavía no hay lecturas registradas para respaldar.');
+    return;
+  }
+
+  const csv = '\uFEFF' + filas.join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const hoy = new Date().toISOString().slice(0, 10);
+  a.href = url;
+  a.download = `respaldo_sm1_${hoy}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 
 function generarHtmlAviso() {
   if (!state.ruta.length) return '<p>Sin datos</p>';
@@ -460,10 +739,6 @@ function imprimirAviso() {
     </html>`);
   w.document.close();
 }
-
-/* ============================================================
-   MODAL DE CONFIGURACIÓN Y CALENDARIO
-   ============================================================ */
 
 function abrirConfig() {
   const cfg = state.configAviso || {};
@@ -606,10 +881,6 @@ function verVistaPrevia() {
   box.classList.remove('hidden');
 }
 
-/* ============================================================
-   INICIO DE LA APP
-   ============================================================ */
-
 document.addEventListener('DOMContentLoaded', () => {
   $('btnAnterior')?.addEventListener('click', irAnterior);
   $('btnSiguiente')?.addEventListener('click', irSiguiente);
@@ -635,7 +906,6 @@ document.addEventListener('DOMContentLoaded', () => {
     manejarTecla(btn.getAttribute('data-key'));
   });
 
-  // Registrar Service Worker
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch((err) => {
       console.warn('No se pudo registrar SW:', err);
