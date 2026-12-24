@@ -115,7 +115,7 @@ html, body {
 
 .ficha-valor { font-weight: bold; }
 
-.ficha-row.center .ficha-valor { color: #111; }
+.ficha-row.center .ficha-valor { color: #fde68a; }
 
 .meses-deuda {
   margin-top: 6px;
