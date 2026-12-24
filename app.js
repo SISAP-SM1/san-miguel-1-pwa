@@ -1,12 +1,13 @@
 /* ============================================================
    SISTEMA DE AGUA POTABLE "SAN MIGUEL 1" — Frontend PWA
-   Modo Calle Seguro: Cola Local + Subida Confirmada + Respaldo CSV
-   (Cálculos y formato visual intactos)
+   v19: Ciclo Limpio con Candado por Pendientes + Aviso 4 Secciones
+   "MESES POR PAGAR" / "MONTO TOTAL A CANCELAR"
    ============================================================ */
 
 const API_URL = 'https://script.google.com/macros/s/AKfycbxW-hOIezAjhKlRpNG7wq3T9RSAYGyrNjo2NrRuo-2Najaa_dWTqfXkjfT7w7mQq77DAg/exec';
-const STORAGE_KEY = 'sm1_cache_v17';
+const STORAGE_KEY = 'sm1_cache_v19';
 const QUEUE_KEY = 'sm1_cola_pendientes_v1';
+const META_KEY = 'sm1_meta_ciclo_v1';
 
 const MESES_NOMBRES = [
   'ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO',
@@ -27,7 +28,9 @@ const state = {
   diasCobro: [],
   calYear: new Date().getFullYear(),
   calMonth: new Date().getMonth(),
-  cola: {} // { [cod]: { cod, lecturaActual, forzarSobrescritura, fechaHoraRegistro, registro, nombre, nul, estado } }
+  cola: {},
+  ultimaCargaMs: 0,
+  cicloLimpioListo: false
 };
 
 function $(id) {
@@ -59,10 +62,41 @@ function ahoraTexto() {
   return `${dd}/${mm}/${yyyy}    ${hh}:${mi}:${ss}`;
 }
 
+function formatearHaceCuanto(ms) {
+  if (!ms || ms <= 0) return 'sin registro de carga previa';
+  const diffMin = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (diffMin < 1) return 'hace menos de 1 minuto';
+  if (diffMin < 60) return `hace ${diffMin} min`;
+  const hrs = Math.floor(diffMin / 60);
+  const rem = diffMin % 60;
+  return rem > 0 ? `hace ${hrs} h ${rem} min` : `hace ${hrs} h`;
+}
+
 function pedirAlmacenamientoPersistente() {
   if (navigator.storage && navigator.storage.persist) {
     navigator.storage.persist().catch(() => {});
   }
+}
+
+function guardarMetaCiclo() {
+  try {
+    localStorage.setItem(META_KEY, JSON.stringify({
+      ultimaCargaMs: state.ultimaCargaMs,
+      cicloLimpioListo: state.cicloLimpioListo
+    }));
+  } catch (_) {}
+}
+
+function cargarMetaCiclo() {
+  try {
+    const raw = localStorage.getItem(META_KEY);
+    if (!raw) return;
+    const meta = JSON.parse(raw);
+    if (meta && typeof meta === 'object') {
+      state.ultimaCargaMs = Number(meta.ultimaCargaMs) || 0;
+      state.cicloLimpioListo = Boolean(meta.cicloLimpioListo);
+    }
+  } catch (_) {}
 }
 
 function guardarColaLocal() {
@@ -72,6 +106,7 @@ function guardarColaLocal() {
     console.warn('No se pudo guardar cola local:', err);
   }
   actualizarBarraSegura();
+  sincronizarControlesCicloModal();
 }
 
 function cargarColaLocal() {
@@ -99,6 +134,7 @@ function guardarCacheLocal() {
       idx: state.idx
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    guardarMetaCiclo();
   } catch (err) {
     console.warn('No se pudo guardar caché local:', err);
   }
@@ -106,11 +142,8 @@ function guardarCacheLocal() {
 
 function cargarCacheLocal() {
   try {
-    const raw =
-      localStorage.getItem(STORAGE_KEY) ||
-      localStorage.getItem('sm1_cache_v14') ||
-      localStorage.getItem('sm1_cache_v13') ||
-      localStorage.getItem('sm1_cache_v12');
+    // Corte duro: solo lee la clave del ciclo activo (sin fallbacks a meses viejos)
+    const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return false;
     const data = JSON.parse(raw);
     if (!data || !Array.isArray(data.ruta) || data.ruta.length === 0) return false;
@@ -186,6 +219,149 @@ function actualizarBarraSegura() {
   }
 }
 
+function inyectarControlesCicloEnConfig() {
+  const modal = $('configModal');
+  if (!modal || $('sm1CicloBox')) return;
+
+  const box = document.createElement('div');
+  box.id = 'sm1CicloBox';
+  box.style.cssText = [
+    'margin:12px 0',
+    'padding:12px',
+    'border-radius:10px',
+    'background:#0f172a',
+    'border:1px solid #475569',
+    'color:#f8fafc'
+  ].join(';');
+
+  box.innerHTML = `
+    <div style="font-weight:700;font-size:14px;margin-bottom:6px;">Inicio de nuevo mes (limpieza total)</div>
+    <div id="sm1CicloEstado" style="font-size:12px;color:#cbd5e1;margin-bottom:10px;"></div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;">
+      <button type="button" id="btnCicloAccion" style="padding:8px 12px;border-radius:8px;border:none;font-weight:700;cursor:pointer;"></button>
+      <button type="button" id="btnCicloCSV" style="padding:8px 12px;border-radius:8px;border:1px solid #64748b;background:#1e293b;color:#fff;font-weight:600;cursor:pointer;">
+        Respaldar CSV antes
+      </button>
+    </div>
+  `;
+
+  const bodyTarget = modal.querySelector('.modal-body') || modal.querySelector('.modal-content') || modal;
+  bodyTarget.appendChild(box);
+
+  $('btnCicloAccion').addEventListener('click', manejarAccionCiclo);
+  $('btnCicloCSV').addEventListener('click', descargarRespaldoCSV);
+  sincronizarControlesCicloModal();
+}
+
+function sincronizarControlesCicloModal() {
+  const estadoEl = $('sm1CicloEstado');
+  const btn = $('btnCicloAccion');
+  if (!estadoEl || !btn) return;
+
+  const pendientes = obtenerPendientesLista().length;
+  const frescura = formatearHaceCuanto(state.ultimaCargaMs);
+
+  if (pendientes > 0) {
+    estadoEl.textContent = `🔒 Bloqueado: tienes ${pendientes} lectura(s) pendiente(s). Sube pendientes o descarga CSV primero.`;
+    estadoEl.style.color = '#fca5a5';
+    btn.textContent = 'Limpiar datos (bloqueado)';
+    btn.disabled = true;
+    btn.style.background = '#475569';
+    btn.style.color = '#cbd5e1';
+    btn.style.opacity = '0.7';
+    return;
+  }
+
+  if (state.cicloLimpioListo) {
+    estadoEl.textContent = '✨ Limpieza confirmada. La tablet está en blanco y lista para recibir el nuevo mes.';
+    estadoEl.style.color = '#86efac';
+    btn.textContent = 'Cargar datos del nuevo mes';
+    btn.disabled = false;
+    btn.style.background = '#16a34a';
+    btn.style.color = '#ffffff';
+    btn.style.opacity = '1';
+    return;
+  }
+
+  estadoEl.textContent = `Datos actuales: ${frescura}.`;
+  estadoEl.style.color = '#fde68a';
+  btn.textContent = 'Limpiar datos viejos';
+  btn.disabled = false;
+  btn.style.background = '#dc2626';
+  btn.style.color = '#ffffff';
+  btn.style.opacity = '1';
+}
+
+async function purgarCachesServiceWorker() {
+  if (!('caches' in window)) return;
+  try {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter((k) => k.startsWith('sm1-'))
+        .map((k) => caches.delete(k))
+    );
+  } catch (err) {
+    console.warn('No se pudieron purgar caches SW:', err);
+  }
+}
+
+async function manejarAccionCiclo() {
+  const pendientes = obtenerPendientesLista().length;
+  if (pendientes > 0) {
+    alert(`Hay ${pendientes} lectura(s) pendiente(s) por subir.\nPrimero sube pendientes o descarga el respaldo CSV.`);
+    sincronizarControlesCicloModal();
+    return;
+  }
+
+  if (!state.cicloLimpioListo) {
+    const frescura = formatearHaceCuanto(state.ultimaCargaMs);
+    const ok = confirm(
+      `⚠️ ADVERTENCIA DE LIMPIEZA TOTAL\n\n` +
+      `Los datos actuales fueron cargados ${frescura}.\n` +
+      `Si continúas, se borrará TODO lo que tiene la PWA (socios, lecturas, deudas y cachés viejas) y quedará en blanco.\n\n` +
+      `¿Deseas limpiar todo ahora?`
+    );
+    if (!ok) return;
+
+    const clavesViejas = [
+      STORAGE_KEY, QUEUE_KEY, META_KEY,
+      'sm1_cache_v18', 'sm1_cache_v17', 'sm1_cache_v16',
+      'sm1_cache_v15', 'sm1_cache_v14', 'sm1_cache_v13', 'sm1_cache_v12'
+    ];
+    clavesViejas.forEach((k) => {
+      try { localStorage.removeItem(k); } catch (_) {}
+    });
+    await purgarCachesServiceWorker();
+
+    state.ruta = [];
+    state.datos = {};
+    state.morosos = {};
+    state.parametros = {};
+    state.configAviso = {};
+    state.nombresMeses = [];
+    state.secciones = [];
+    state.porSeccion = {};
+    state.idx = 0;
+    state.seccionActiva = null;
+    state.cola = {};
+    state.ultimaCargaMs = 0;
+    state.cicloLimpioListo = true;
+
+    guardarMetaCiclo();
+    actualizarBarraSegura();
+    renderSecciones();
+    renderFichaActual();
+    sincronizarControlesCicloModal();
+    setStatus('Limpieza lista — carga el nuevo mes', '#fde68a');
+    return;
+  }
+
+  // Cargar datos del nuevo mes como si fuera la primera vez
+  sincronizarControlesCicloModal();
+  await cargarDatosFrescosDesdeSheets(true);
+}
+
 function calcularLocalMismaRegla(d, lecturaActual) {
   const tarifaBase = Number(state.parametros['TARIFA_BASE_M3']) || 7;
   const tarifaAdicional = Number(state.parametros['TARIFA_ADICIONAL_M3']) || 7;
@@ -230,7 +406,6 @@ function actualizarMesActualLocalEnMorosos(cod, totalMes) {
   const meses = Array.isArray(m.meses) ? m.meses.slice() : [0, 0, 0, 0, 0, 0];
   const idxMes = obtenerIndiceMesPeriodo(state.nombresMeses);
 
-  // Sobrescribe solo el slot del mes actual (no duplica ni suma dos veces)
   meses[idxMes] = Number(totalMes) || 0;
 
   let totalDeuda = 0;
@@ -239,7 +414,7 @@ function actualizarMesActualLocalEnMorosos(cod, totalMes) {
     const val = Number(meses[i]);
     if (!isNaN(val) && val > 0) {
       totalDeuda += val;
-      if (val > 1) mesesAdeudados++;
+      mesesAdeudados++;
     }
   }
 
@@ -251,14 +426,13 @@ function actualizarMesActualLocalEnMorosos(cod, totalMes) {
   };
 }
 
-function construirDetalleMesesSinDuplicar(m, d, periodo) {
+function construirResumenLocalMeses(m, d, periodo) {
   const valoresMeses = Array.isArray(m.meses) ? m.meses : [];
   const periodoUpper = String(periodo || '').trim().toUpperCase();
-  const mesActualNombre = periodoUpper.split(/[-/\s]/)[0].trim();
+  const mesActualNombre = periodoUpper.split(/[-/\s]/)[0].trim() || 'MES ACTUAL';
   const idxMesActual = obtenerIndiceMesPeriodo(state.nombresMeses);
   const totalMesActual = Number(d.totalMes);
 
-  // Mapa deduplicado por nombre de mes para evitar que el mes actual aparezca o sume dos veces
   const mesesMap = new Map();
 
   for (let i = 0; i < valoresMeses.length; i++) {
@@ -269,33 +443,32 @@ function construirDetalleMesesSinDuplicar(m, d, periodo) {
     }
   }
 
-  if (mesActualNombre) {
-    if (!mesesMap.has(mesActualNombre)) {
-      const valActual = !isNaN(totalMesActual) && totalMesActual > 0
-        ? totalMesActual
-        : (Number(valoresMeses[idxMesActual]) || 0);
-      mesesMap.set(mesActualNombre, valActual);
-    } else if (!isNaN(totalMesActual) && totalMesActual > 0) {
-      // Si ya existía el mes actual en el mapa, lo sincronizamos sin duplicar fila
-      mesesMap.set(mesActualNombre, totalMesActual);
-    }
+  if (!mesesMap.has(mesActualNombre)) {
+    const valActual = !isNaN(totalMesActual) && totalMesActual > 0
+      ? totalMesActual
+      : (Number(valoresMeses[idxMesActual]) || 0);
+    mesesMap.set(mesActualNombre, valActual);
+  } else if (!isNaN(totalMesActual) && totalMesActual > 0) {
+    mesesMap.set(mesActualNombre, totalMesActual);
   }
 
-  let sumaDeduplicada = 0;
+  let totalDeudaFinal = 0;
+  let cantidadMeses = 0;
   mesesMap.forEach((val) => {
     const n = Number(val);
-    if (!isNaN(n) && n > 0) sumaDeduplicada += n;
+    if (!isNaN(n) && n > 0) {
+      totalDeudaFinal += n;
+      cantidadMeses++;
+    }
   });
 
-  // Si m.totalDeuda está presente y no es menor que la suma deduplicada, usamos el mayor sin duplicar
-  const totalDeudaSheet = Number(m.totalDeuda);
-  const totalDeudaFinal = (!isNaN(totalDeudaSheet) && totalDeudaSheet > 0)
-    ? Math.max(totalDeudaSheet, sumaDeduplicada)
-    : sumaDeduplicada;
+  const tieneAnteriores = cantidadMeses > 1 || (totalDeudaFinal > (isNaN(totalMesActual) ? 0 : totalMesActual));
 
   return {
     mesesMap,
-    totalDeudaFinal
+    cantidadMeses,
+    totalDeudaFinal,
+    tieneAnteriores
   };
 }
 
@@ -337,18 +510,8 @@ function cargarDesdeSheetJSONP() {
   });
 }
 
-async function inicializarDatos() {
-  pedirAlmacenamientoPersistente();
-  cargarColaLocal();
-  inyectarBarraSegura();
-  setStatus('Cargando…', '#fde68a');
-
-  if (cargarCacheLocal()) {
-    renderSecciones();
-    renderFichaActual();
-    setStatus('Actualizando…', '#fde68a');
-  }
-
+async function cargarDatosFrescosDesdeSheets(desdeCicloLimpio = false) {
+  setStatus('Cargando mes nuevo…', '#fde68a');
   try {
     const res = await cargarDesdeSheetJSONP();
     if (!res || !res.ok) {
@@ -363,38 +526,82 @@ async function inicializarDatos() {
     state.nombresMeses = res.nombresMeses || [];
     state.secciones = res.secciones || [];
     state.porSeccion = res.porSeccion || {};
+    state.idx = 0;
+    state.seccionActiva = null;
+    state.ultimaCargaMs = Date.now();
+    state.cicloLimpioListo = false;
 
-    obtenerPendientesLista().forEach((item) => {
-      if (item.registro) {
-        state.datos[item.cod] = item.registro;
-        actualizarMesActualLocalEnMorosos(item.cod, item.registro.totalMes);
-      }
-    });
-
-    if (state.idx >= state.ruta.length) state.idx = 0;
+    if (!desdeCicloLimpio) {
+      obtenerPendientesLista().forEach((item) => {
+        if (item.registro) {
+          state.datos[item.cod] = item.registro;
+          actualizarMesActualLocalEnMorosos(item.cod, item.registro.totalMes);
+        }
+      });
+    } else {
+      state.cola = {};
+      guardarColaLocal();
+    }
 
     guardarCacheLocal();
     renderSecciones();
     renderFichaActual();
     actualizarBarraSegura();
+    sincronizarControlesCicloModal();
     setStatus(`En línea (${state.ruta.length} socios)`, '#86efac');
+    if (desdeCicloLimpio) {
+      alert(`Nuevo mes cargado en limpio (${state.ruta.length} socios).`);
+    }
   } catch (err) {
     console.error(err);
     if (state.ruta.length > 0) {
       setStatus(`Sin conexión (local: ${state.ruta.length})`, '#fca5a5');
     } else {
       setStatus('Error de carga', '#fca5a5');
-      alert('No se pudieron cargar los datos de Google Sheets.\nRevisa tu internet o los permisos del Web App.\n\nDetalle: ' + err.message);
+      alert('No se pudieron cargar los datos de Google Sheets.\n\nDetalle: ' + err.message);
     }
+    sincronizarControlesCicloModal();
   }
+}
+
+async function inicializarDatos() {
+  pedirAlmacenamientoPersistente();
+  cargarMetaCiclo();
+  cargarColaLocal();
+  inyectarBarraSegura();
+  inyectarControlesCicloEnConfig();
+
+  if (state.cicloLimpioListo) {
+    renderSecciones();
+    renderFichaActual();
+    sincronizarControlesCicloModal();
+    setStatus('Limpieza lista — carga el nuevo mes', '#fde68a');
+    return;
+  }
+
+  setStatus('Cargando…', '#fde68a');
+  if (cargarCacheLocal()) {
+    renderSecciones();
+    renderFichaActual();
+    sincronizarControlesCicloModal();
+    setStatus('Actualizando…', '#fde68a');
+  }
+
+  await cargarDatosFrescosDesdeSheets(false);
 }
 
 function renderFichaActual() {
   if (!state.ruta.length) {
-    $('fNul').textContent = '—';
-    $('fCod').textContent = '—';
-    $('fNombre').textContent = 'Sin datos';
-    $('nulRuta').textContent = '—';
+    if ($('fNul')) $('fNul').textContent = '—';
+    if ($('fCod')) $('fCod').textContent = '—';
+    if ($('fNombre')) $('fNombre').textContent = 'Sin datos';
+    if ($('nulRuta')) $('nulRuta').textContent = '—';
+    if ($('fTotalMeses')) $('fTotalMeses').textContent = '0';
+    if ($('fTotalDeuda')) $('fTotalDeuda').textContent = '0 Bs';
+    if ($('mesesDeuda')) {
+      $('mesesDeuda').innerHTML = '';
+      $('mesesDeuda').classList.remove('visible');
+    }
     return;
   }
 
@@ -417,19 +624,15 @@ function renderFichaActual() {
   $('fRecon').textContent = formatearNumero(d.reconexion);
   $('fTotal').textContent = formatearNumero(d.totalMes);
 
-  const { mesesMap, totalDeudaFinal } = construirDetalleMesesSinDuplicar(m, d, periodo);
-  const mesesAdeudados = m.mesesAdeudados !== undefined && m.mesesAdeudados !== '' ? m.mesesAdeudados : mesesMap.size;
-
-  $('fTotalMeses').textContent = String(mesesAdeudados);
+  const { mesesMap, cantidadMeses, totalDeudaFinal } = construirResumenLocalMeses(m, d, periodo);
+  $('fTotalMeses').textContent = String(cantidadMeses);
   $('fTotalDeuda').textContent = formatearNumero(totalDeudaFinal) + ' Bs';
 
   const contMeses = $('mesesDeuda');
   if (contMeses) {
     const lineas = [];
     mesesMap.forEach((val, nomMes) => {
-      if (Number(val) > 0) {
-        lineas.push(`<div class="mes-line"><span>${nomMes}</span><span>${formatearNumero(val)} Bs</span></div>`);
-      }
+      lineas.push(`<div class="mes-line"><span>${nomMes}</span><span>${formatearNumero(val)} Bs</span></div>`);
     });
     if (lineas.length > 0) {
       contMeses.innerHTML = lineas.join('');
@@ -573,7 +776,7 @@ async function registrarLectura(forzar = false) {
   guardarColaLocal();
   guardarCacheLocal();
   renderFichaActual();
-  setStatus('Guardado en tablet ⏳ (pendiente)', '#fde68a');
+  setStatus('Listo para imprimir ✅ (subiendo…)', '#fde68a');
 
   if (navigator.onLine) {
     enviarItemASheets(cod, true);
@@ -646,6 +849,7 @@ async function subirColaPendientes() {
   }
 
   actualizarBarraSegura();
+  sincronizarControlesCicloModal();
   if (failCount === 0) {
     setStatus(`Todo subido (${okCount}) ✅`, '#86efac');
     alert(`Se confirmaron ${okCount} lecturas en Google Sheets.`);
@@ -732,13 +936,17 @@ function generarHtmlAviso() {
   const mostrarNueva = Boolean(cfg.MOSTRAR_FECHA_NUEVA_LECTURA);
   const fecNueva = cfg.FECHA_NUEVA_LECTURA || '';
 
-  const { mesesMap, totalDeudaFinal } = construirDetalleMesesSinDuplicar(m, d, periodo);
+  const { mesesMap, totalDeudaFinal, tieneAnteriores } = construirResumenLocalMeses(m, d, periodo);
   const detalleMesesHtml = [];
   mesesMap.forEach((val, nomMes) => {
     detalleMesesHtml.push(
       `<div class="mora-row"><span>${nomMes}</span><span>${formatearNumero(val)}</span></div>`
     );
   });
+
+  const notaTotal = tieneAnteriores
+    ? 'Incluye saldos de meses anteriores.'
+    : 'Al día en meses anteriores.';
 
   return `
     <div class="aviso-ticket">
@@ -762,6 +970,8 @@ function generarHtmlAviso() {
         <span class="aviso-box aviso-w60 aviso-center">${fecAct}</span>
       </div>
 
+      <hr class="aviso-hr-thick">
+
       <div class="aviso-line">
         <span class="aviso-box aviso-w45">LECTURA ACTUAL</span>
         <span class="aviso-box aviso-w25 aviso-right aviso-bold">${formatearNumero(d.lecturaActual)}</span>
@@ -777,7 +987,7 @@ function generarHtmlAviso() {
       <div class="aviso-line">
         <span class="aviso-box aviso-w45">CONSUMO M3</span>
         <span class="aviso-box aviso-w15 aviso-center">${formatearNumero(d.m3)}</span>
-        <span class="aviso-dark aviso-w40 aviso-line"><span>Bs.</span><strong>${formatearNumero(d.totalBs)}</strong></span>
+        <span class="aviso-box aviso-w40 aviso-line"><span>Bs.</span><strong>${formatearNumero(d.totalBs)}</strong></span>
       </div>
 
       <div class="aviso-center aviso-bold aviso-sec">MULTAS APLICADAS</div>
@@ -785,23 +995,27 @@ function generarHtmlAviso() {
       <div class="aviso-box aviso-line"><span>MULTA POR RECONEXION Bs.</span><span>${formatearNumero(d.reconexion)}</span></div>
       <div class="aviso-box aviso-line aviso-bold"><span>TOTAL MES ACTUAL Bs.</span><span>${formatearNumero(d.totalMes)}</span></div>
 
-      <div class="aviso-center aviso-bold aviso-sec">MESES ADEUDADOS</div>
+      <hr class="aviso-hr-thick">
+
+      <div class="aviso-center aviso-bold aviso-sec">MESES POR PAGAR</div>
       <div class="moras-lista">
         ${detalleMesesHtml.join('')}
       </div>
 
       <div class="aviso-line aviso-sec">
-        <span class="aviso-dark aviso-w55 aviso-bold">TOTAL DEUDA</span>
-        <span class="aviso-dark aviso-w15 aviso-center">Bs.</span>
-        <span class="aviso-dark aviso-w30 aviso-center aviso-bold">${formatearNumero(totalDeudaFinal)}</span>
+        <span class="aviso-dark aviso-w60 aviso-bold">MONTO TOTAL A CANCELAR</span>
+        <span class="aviso-dark aviso-w12 aviso-center">Bs.</span>
+        <span class="aviso-dark aviso-w28 aviso-center aviso-bold aviso-big">${formatearNumero(totalDeudaFinal)}</span>
       </div>
+      <div class="aviso-center aviso-nota">${notaTotal}</div>
 
-      <div class="aviso-line aviso-sec"><span>HORARIO DE COBROS:</span><strong class="aviso-right">${horario}</strong></div>
-      <div class="aviso-line"><span>DIAS DE COBRO</span><strong class="aviso-right">${diasCobro}</strong></div>
+      <hr class="aviso-hr-thick">
+
+      <div class="aviso-line"><span>HORARIO DE COBROS:</span><strong class="aviso-right">${horario}</strong></div>
+      <div class="aviso-line"><span>DIAS DE COBRO:</span><strong class="aviso-right">${diasCobro}</strong></div>
       ${mostrarNueva && fecNueva ? `<div class="aviso-line"><span>NUEVA LECTURA:</span><strong class="aviso-right">${fecNueva}</strong></div>` : ''}
 
-      <hr class="aviso-hr">
-      <div class="aviso-center aviso-bold">REGLAMENTO</div>
+      <div class="aviso-center aviso-bold aviso-sec">REGLAMENTO</div>
       <div class="aviso-reg">*MULTA DE 10 Bs POR MES VENCIDO</div>
       <div class="aviso-reg">*CORTE DE SERVICIO AL 3er MES ADEUDADO</div>
       <div class="aviso-reg">*RECONEXION DE SERVICIO 50Bs. MULTA</div>
@@ -828,17 +1042,20 @@ function imprimirAviso() {
         .aviso-ticket { font-family: Arial, Helvetica, sans-serif; font-size: 11px; color: #000; }
         .aviso-line { display: flex; justify-content: space-between; align-items: center; gap: 4px; margin: 2px 0; }
         .aviso-box { border: 1px solid #000; border-radius: 4px; padding: 2px 5px; }
-        .aviso-dark { background: #000; color: #fff; border-radius: 4px; padding: 2px 6px; }
+        .aviso-dark { background: #000; color: #fff; border-radius: 4px; padding: 3px 5px; }
         .aviso-center { text-align: center; }
         .aviso-right { text-align: right; }
         .aviso-bold { font-weight: 700; }
+        .aviso-big { font-size: 13px; }
         .aviso-sec { margin-top: 5px; }
-        .aviso-w15 { width: 15%; } .aviso-w20 { width: 20%; } .aviso-w25 { width: 25%; }
-        .aviso-w30 { width: 30%; } .aviso-w40 { width: 40%; } .aviso-w45 { width: 45%; }
-        .aviso-w55 { width: 55%; } .aviso-w60 { width: 60%; }
+        .aviso-w12 { width: 12%; } .aviso-w15 { width: 15%; } .aviso-w20 { width: 20%; }
+        .aviso-w25 { width: 25%; } .aviso-w28 { width: 28%; } .aviso-w30 { width: 30%; }
+        .aviso-w40 { width: 40%; } .aviso-w45 { width: 45%; } .aviso-w55 { width: 55%; }
+        .aviso-w60 { width: 60%; }
         .moras-lista { width: 70%; margin: 2px auto 4px auto; }
         .mora-row { display: flex; justify-content: space-between; padding: 1px 4px; }
-        .aviso-hr { border: 0; border-top: 2px solid #000; margin: 6px 0; }
+        .aviso-hr-thick { border: 0; border-top: 2px solid #000; margin: 6px 0; }
+        .aviso-nota { font-size: 9px; font-style: italic; margin-top: 2px; }
         .aviso-reg { font-size: 10px; line-height: 1.3; }
       </style>
     </head>
@@ -866,6 +1083,8 @@ function abrirConfig() {
 
   renderCalendario();
   renderChipsDias();
+  inyectarControlesCicloEnConfig();
+  sincronizarControlesCicloModal();
   $('avisoPreview').classList.add('hidden');
   $('configModal').classList.remove('hidden');
 }

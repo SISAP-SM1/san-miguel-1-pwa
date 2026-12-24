@@ -1,4 +1,4 @@
-const CACHE = 'sm1-v14';
+const CACHE = 'sm1-v19';
 const ASSETS = ['./index.html', './app.js', './styles.css', './manifest.json'];
 
 self.addEventListener('install', function(ev) {
